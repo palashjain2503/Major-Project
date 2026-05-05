@@ -1,0 +1,23 @@
+{
+  "class_names": [
+    "Wake",
+    "N1",
+    "N2",
+    "N3",
+    "REM"
+  ],
+  "index_to_class": {
+    "0": "Wake",
+    "1": "N1",
+    "2": "N2",
+    "3": "N3",
+    "4": "REM"
+  },
+  "config": {
+    "sampling_frequency": 100,
+    "epoch_length": 3000,
+    "sequence_length": 5,
+    "num_classes": 5
+  },
+  "checkpoint_path": "backend\\models\\sleep_stage_hybrid_cnn_bilstm.pth"
+}

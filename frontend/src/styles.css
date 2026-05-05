@@ -619,6 +619,48 @@ button:hover {
   flex-wrap: wrap;
 }
 
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.upload-status {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.success-text {
+  color: #1d6b3f;
+  font-weight: 600;
+}
+
+.error-text {
+  color: #b42318;
+  font-weight: 600;
+}
+
+.json-card {
+  margin-top: 16px;
+}
+
+.json-output {
+  max-height: 320px;
+  overflow: auto;
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--outline);
+  background: rgba(255, 255, 255, 0.7);
+  font-size: 0.85rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
 input[type="file"] {
   padding: 8px 12px;
   border-radius: 12px;

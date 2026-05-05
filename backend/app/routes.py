@@ -1,8 +1,27 @@
+import io
+import json
 import math
+import os
 from datetime import datetime
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+import matplotlib
+import matplotlib.pyplot as plt
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+import numpy as np
+from fpdf import FPDF
 from bson import ObjectId
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
+
+from .sleep_inference import (
+    DEFAULT_EPOCH_LENGTH,
+    predict_sleep_recording,
+    predict_sleep_sequence,
+)
 
 
 def register_routes(app) -> None:
@@ -46,9 +65,559 @@ def register_routes(app) -> None:
             return None
         return num / (den_x * den_y)
 
+    def pick_edf_channel(labels, requested_label):
+        if not labels:
+            return None
+        if requested_label and requested_label in labels:
+            return labels.index(requested_label)
+        preferred = ["EEG Fpz-Cz", "EEG Pz-Oz", "EEG", "C3", "C4", "CZ", "PZ", "OZ"]
+        lowered = [label.lower() for label in labels]
+        for key in preferred:
+            key_lower = key.lower()
+            for idx, label in enumerate(lowered):
+                if key_lower in label:
+                    return idx
+        return 0
+
+    def read_edf_signal(file, requested_channel, max_minutes=None):
+        temp_path = None
+        raw = None
+        try:
+            with NamedTemporaryFile(suffix=".edf", delete=False) as temp_file:
+                file.save(temp_file)
+                temp_path = temp_file.name
+
+            raw = mne.io.read_raw_edf(temp_path, preload=False, verbose="error")
+            labels = list(raw.ch_names)
+            channel_index = pick_edf_channel(labels, requested_channel)
+            if channel_index is None:
+                raise ValueError("no channels found in EDF file")
+
+            channel_label = labels[channel_index]
+            sample_rate = float(raw.info.get("sfreq", 0.0))
+            total_samples = int(raw.n_times)
+            max_samples = None
+            if max_minutes and sample_rate > 0:
+                max_samples = int(sample_rate * 60 * float(max_minutes))
+                if max_samples < 1:
+                    max_samples = None
+
+            analysis_samples = total_samples
+            if max_samples is not None:
+                analysis_samples = min(total_samples, max_samples)
+
+            data = raw.get_data(picks=[channel_index], start=0, stop=analysis_samples)
+
+            recording = np.asarray(data, dtype=np.float32).reshape(-1)
+            if recording.size == 0:
+                raise ValueError("selected channel contains no samples")
+
+            return recording, sample_rate, labels, channel_label, total_samples, analysis_samples
+        finally:
+            if raw is not None:
+                raw.close()
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
+
+    def compute_sleep_score(stage_percentages):
+        targets = {
+            "Wake": (0.0, 10.0),
+            "N1": (5.0, 10.0),
+            "N2": (45.0, 55.0),
+            "N3": (13.0, 23.0),
+            "REM": (20.0, 25.0),
+        }
+        weights = {
+            "Wake": 1.6,
+            "N1": 0.7,
+            "N2": 1.0,
+            "N3": 1.4,
+            "REM": 1.2,
+        }
+        deviations = {}
+        total_penalty = 0.0
+
+        for stage, (low, high) in targets.items():
+            value = float(stage_percentages.get(stage, 0.0))
+            if value < low:
+                diff = low - value
+                status = "below"
+            elif value > high:
+                diff = value - high
+                status = "above"
+            else:
+                diff = 0.0
+                status = "within"
+            deviations[stage] = {
+                "value": value,
+                "low": low,
+                "high": high,
+                "diff": diff,
+                "status": status,
+            }
+            total_penalty += diff * weights.get(stage, 1.0)
+
+        score = max(0.0, min(100.0, 100.0 - total_penalty))
+        if score >= 85:
+            category = "Excellent"
+        elif score >= 70:
+            category = "Good"
+        elif score >= 55:
+            category = "Fair"
+        else:
+            category = "Needs improvement"
+
+        return int(round(score)), category, deviations
+
+    def plot_sleep_score(score, output_path):
+        fig, ax = plt.subplots(figsize=(6, 1.8))
+        ax.barh(["Sleep score"], [score], color="#ff7a3d")
+        ax.set_xlim(0, 100)
+        ax.set_xlabel("Score")
+        ax.set_title("Sleep score (0-100)")
+        ax.text(score + 2, 0, f"{score}", va="center", fontsize=10)
+        ax.grid(axis="x", linestyle="--", alpha=0.4)
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=150)
+        plt.close(fig)
+
+    def plot_stage_distribution(stage_percentages, targets, output_path):
+        stages = ["Wake", "N1", "N2", "N3", "REM"]
+        values = [float(stage_percentages.get(stage, 0.0)) for stage in stages]
+        colors = ["#ff7a3d", "#ffb168", "#122c38", "#2d6a4f", "#5aa9e6"]
+
+        fig, ax = plt.subplots(figsize=(6, 2.8))
+        ax.bar(stages, values, color=colors)
+        ax.set_ylim(0, 100)
+        ax.set_ylabel("Percentage")
+        ax.set_title("Stage distribution vs targets")
+        ax.grid(axis="y", linestyle="--", alpha=0.3)
+
+        for idx, stage in enumerate(stages):
+            low, high = targets[stage]
+            ax.plot([idx - 0.2, idx + 0.2], [low, low], color="#2f2f2f", lw=1)
+            ax.plot([idx - 0.2, idx + 0.2], [high, high], color="#2f2f2f", lw=1)
+
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=150)
+        plt.close(fig)
+
+    def plot_stage_deviation(stage_percentages, targets, output_path):
+        stages = ["Wake", "N1", "N2", "N3", "REM"]
+        diffs = []
+        colors = []
+        for stage in stages:
+            value = float(stage_percentages.get(stage, 0.0))
+            low, high = targets[stage]
+            if value < low:
+                diffs.append(value - low)
+                colors.append("#5aa9e6")
+            elif value > high:
+                diffs.append(value - high)
+                colors.append("#ff7a3d")
+            else:
+                diffs.append(0.0)
+                colors.append("#2d6a4f")
+
+        fig, ax = plt.subplots(figsize=(6, 2.6))
+        ax.bar(stages, diffs, color=colors)
+        ax.axhline(0, color="#2f2f2f", lw=1)
+        ax.set_ylabel("Deviation (%)")
+        ax.set_title("Deviation from target ranges")
+        ax.grid(axis="y", linestyle="--", alpha=0.3)
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=150)
+        plt.close(fig)
+
+    def plot_sleep_wake_share(stage_percentages, output_path):
+        wake = float(stage_percentages.get("Wake", 0.0))
+        sleep = max(0.0, 100.0 - wake)
+        fig, ax = plt.subplots(figsize=(4.5, 3.2))
+        ax.pie(
+            [sleep, wake],
+            labels=["Sleep", "Wake"],
+            autopct="%1.1f%%",
+            startangle=90,
+            colors=["#2d6a4f", "#ff7a3d"],
+        )
+        ax.set_title("Sleep vs Wake share")
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=150)
+        plt.close(fig)
+
+    def build_sleep_report_pdf(report):
+        pdf = FPDF(orientation="P", unit="mm", format="A4")
+        pdf.set_margins(15, 15, 15)
+        pdf.set_auto_page_break(auto=True, margin=15)
+        pdf.add_page()
+        content_width = pdf.w - pdf.l_margin - pdf.r_margin
+
+        pdf.set_font("Helvetica", "B", 16)
+        pdf.cell(0, 10, "Sleep Report", ln=True)
+
+        pdf.set_font("Helvetica", "", 11)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(content_width, 6, f"Generated: {report['generated_at']} UTC")
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(content_width, 6, f"File: {report['file_name']}")
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(content_width, 6, f"Channel: {report['channel']}")
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(content_width, 6, f"Sampling rate: {report['sampling_rate']:.2f} Hz")
+        if report.get("epoch_seconds") is not None:
+            pdf.set_x(pdf.l_margin)
+            pdf.multi_cell(content_width, 6, f"Epoch length: {report['epoch_seconds']} seconds")
+        if report.get("analysis_minutes") is not None and report.get("total_minutes") is not None:
+            analysis_minutes = report["analysis_minutes"]
+            total_minutes = report["total_minutes"]
+            if total_minutes > 0 and analysis_minutes < total_minutes - 0.1:
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(
+                    content_width,
+                    6,
+                    (
+                        f"Analysis window: first {analysis_minutes:.1f} minutes "
+                        f"of {total_minutes:.1f} total"
+                    ),
+                )
+            else:
+                pdf.set_x(pdf.l_margin)
+                pdf.multi_cell(content_width, 6, "Analysis window: full recording")
+
+        pdf.ln(2)
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.cell(0, 8, "Sleep Health", ln=True)
+        pdf.set_font("Helvetica", "", 11)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(
+            content_width,
+            6,
+            f"Sleep score: {report['sleep_score']}/100 ({report['sleep_category']}). "
+            "Higher scores indicate stage balance closer to typical healthy ranges.",
+        )
+
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 7, "Stage Distribution", ln=True)
+        pdf.set_font("Helvetica", "B", 10)
+        col_stage = 22
+        col_pct = 26
+        col_target = 34
+        col_delta = content_width - (col_stage + col_pct + col_target)
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(col_stage, 6, "Stage", border=1)
+        pdf.cell(col_pct, 6, "% of night", border=1)
+        pdf.cell(col_target, 6, "Target", border=1)
+        pdf.cell(col_delta, 6, "Delta", border=1, ln=True)
+
+        pdf.set_font("Helvetica", "", 10)
+        for stage in report["stage_order"]:
+            percent = float(report["stage_percentages"].get(stage, 0.0))
+            low, high = report["targets"][stage]
+            dev = report["deviations"][stage]
+            if dev["status"] == "within":
+                delta = 0.0
+            elif dev["status"] == "above":
+                delta = dev["diff"]
+            else:
+                delta = -dev["diff"]
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(col_stage, 6, stage, border=1)
+            pdf.cell(col_pct, 6, f"{percent:.1f}%", border=1)
+            pdf.cell(col_target, 6, f"{low:.0f}-{high:.0f}%", border=1)
+            pdf.cell(col_delta, 6, f"{delta:+.1f}%", border=1, ln=True)
+
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 7, "Key Terms", ln=True)
+        pdf.set_font("Helvetica", "", 10)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(
+            content_width,
+            5,
+            "REM: Dream-rich sleep linked to memory and emotion processing.\n"
+            "N3: Deep slow-wave sleep important for physical recovery.\n"
+            "N2: Light-to-mid sleep that makes up the largest share of the night.\n"
+            "N1: Lightest sleep, typically short.\n"
+            "Wake: Time awake after sleep onset (lower is usually better).",
+        )
+
+        pdf.ln(1)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(0, 7, "Notes", ln=True)
+        pdf.set_font("Helvetica", "", 10)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(
+            content_width,
+            5,
+            "Targets are general adult ranges and can vary by individual, age, and context. "
+            "This report summarizes model predictions and is not a medical diagnosis.",
+        )
+        with TemporaryDirectory() as temp_dir:
+            score_plot_path = os.path.join(temp_dir, "sleep_score.png")
+            stage_plot_path = os.path.join(temp_dir, "stage_distribution.png")
+            deviation_plot_path = os.path.join(temp_dir, "stage_deviation.png")
+            sleep_wake_plot_path = os.path.join(temp_dir, "sleep_wake_share.png")
+            plot_sleep_score(report["sleep_score"], score_plot_path)
+            plot_stage_distribution(
+                report["stage_percentages"],
+                report["targets"],
+                stage_plot_path,
+            )
+            plot_stage_deviation(
+                report["stage_percentages"],
+                report["targets"],
+                deviation_plot_path,
+            )
+            plot_sleep_wake_share(report["stage_percentages"], sleep_wake_plot_path)
+
+            pdf.add_page()
+            content_width = pdf.w - pdf.l_margin - pdf.r_margin
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.cell(0, 8, "Visual Summary", ln=True)
+            pdf.ln(2)
+            pdf.image(score_plot_path, w=content_width)
+            pdf.ln(4)
+            pdf.image(sleep_wake_plot_path, w=content_width)
+
+            pdf.add_page()
+            content_width = pdf.w - pdf.l_margin - pdf.r_margin
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.cell(0, 8, "Stage Charts", ln=True)
+            pdf.ln(2)
+            pdf.image(stage_plot_path, w=content_width)
+            pdf.ln(4)
+            pdf.image(deviation_plot_path, w=content_width)
+
+            output = pdf.output(dest="S")
+            if isinstance(output, str):
+                output_bytes = output.encode("latin-1")
+            else:
+                output_bytes = bytes(output)
+
+        return io.BytesIO(output_bytes)
+
     @api.get("/api/health")
     def health():
         return jsonify(status="ok")
+
+    @api.post("/api/sleep/predict")
+    def predict_sleep_stage():
+        payload = request.get_json(silent=True) or {}
+        sequence = payload.get("sequence")
+        if sequence is None:
+            return jsonify(error="sequence is required in request body"), 400
+
+        model_path = payload.get("model_path") or app.config.get("SLEEP_MODEL_PATH") or None
+
+        try:
+            prediction = predict_sleep_sequence(sequence, model_path=model_path)
+        except FileNotFoundError as exc:
+            return jsonify(error=str(exc)), 503
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        except Exception as exc:
+            return jsonify(error=f"inference failed: {exc}"), 500
+
+        return jsonify(prediction)
+
+    @api.post("/api/sleep/pattern")
+    def predict_sleep_pattern():
+        payload = request.get_json(silent=True) or {}
+        recording = payload.get("recording")
+        if recording is None:
+            return jsonify(error="recording is required in request body"), 400
+
+        model_path = payload.get("model_path") or app.config.get("SLEEP_MODEL_PATH") or None
+        sampling_frequency = payload.get("sampling_frequency")
+        epoch_seconds = payload.get("epoch_seconds")
+        include_predictions = bool(payload.get("include_predictions", False))
+        batch_size = int(payload.get("batch_size", 64))
+
+        try:
+            pattern = predict_sleep_recording(
+                recording,
+                model_path=model_path,
+                sampling_frequency=sampling_frequency,
+                epoch_seconds=epoch_seconds,
+                include_predictions=include_predictions,
+                batch_size=batch_size,
+            )
+        except FileNotFoundError as exc:
+            return jsonify(error=str(exc)), 503
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        except Exception as exc:
+            return jsonify(error=f"inference failed: {exc}"), 500
+
+        return jsonify(pattern)
+
+    @api.post("/api/sleep/upload-edf")
+    def upload_edf_recording():
+        file = request.files.get("file")
+        if file is None or not file.filename:
+            return jsonify(error="file is required as form-data"), 400
+
+        requested_channel = request.form.get("channel")
+        include_recording = request.form.get("include_recording", "false").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        download_full = request.form.get("download", "false").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        preview_samples = int(request.form.get("preview_samples", 3000))
+        try:
+            (
+                recording,
+                sample_rate,
+                labels,
+                channel_label,
+                total_samples,
+                analysis_samples,
+            ) = read_edf_signal(file, requested_channel)
+
+            preview_samples = max(0, min(preview_samples, int(recording.size)))
+            recording_preview = recording[:preview_samples].tolist()
+
+            duration_seconds = None
+            epoch_seconds = None
+            if sample_rate > 0:
+                duration_seconds = float(recording.size / sample_rate)
+                epoch_value = DEFAULT_EPOCH_LENGTH / sample_rate
+                if epoch_value.is_integer():
+                    epoch_seconds = int(epoch_value)
+                else:
+                    epoch_seconds = float(round(epoch_value, 4))
+
+            stats = {
+                "min": float(np.min(recording)),
+                "max": float(np.max(recording)),
+                "mean": float(np.mean(recording)),
+                "std": float(np.std(recording)),
+            }
+
+            payload = {
+                "recording_preview": recording_preview,
+                "recording_preview_samples": int(preview_samples),
+                "recording_total_samples": int(total_samples),
+                "recording_included": include_recording,
+                "sampling_frequency": int(sample_rate) if sample_rate.is_integer() else sample_rate,
+                "epoch_seconds": epoch_seconds,
+                "channel": channel_label,
+                "available_channels": labels,
+                "samples": int(analysis_samples),
+                "duration_seconds": duration_seconds,
+                "stats": stats,
+            }
+
+            if include_recording and download_full:
+                payload["recording"] = recording.tolist()
+                json_bytes = json.dumps(payload).encode("utf-8")
+                return send_file(
+                    io.BytesIO(json_bytes),
+                    mimetype="application/json",
+                    as_attachment=True,
+                    download_name="sleep_recording.json",
+                )
+
+            if include_recording:
+                payload["recording"] = recording.tolist()
+
+            return jsonify(payload)
+        except Exception as exc:
+            return jsonify(error=f"failed to read EDF: {exc}"), 400
+
+    @api.post("/api/sleep/report-edf")
+    def report_edf():
+        file = request.files.get("file")
+        if file is None or not file.filename:
+            return jsonify(error="file is required as form-data"), 400
+
+        requested_channel = request.form.get("channel")
+        report_minutes_raw = request.form.get("report_minutes", "120")
+        try:
+            report_minutes = float(report_minutes_raw)
+            if report_minutes <= 0:
+                report_minutes = None
+        except (TypeError, ValueError):
+            report_minutes = 120.0
+        model_path = app.config.get("SLEEP_MODEL_PATH") or None
+        generated_at = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+
+        try:
+            (
+                recording,
+                sample_rate,
+                labels,
+                channel_label,
+                total_samples,
+                analysis_samples,
+            ) = read_edf_signal(file, requested_channel, max_minutes=report_minutes)
+            pattern = predict_sleep_recording(
+                recording,
+                model_path=model_path,
+                include_predictions=False,
+                batch_size=64,
+            )
+        except FileNotFoundError as exc:
+            return jsonify(error=str(exc)), 503
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        except Exception as exc:
+            return jsonify(error=f"report generation failed: {exc}"), 500
+
+        stage_percentages = pattern.get("stage_percentages", {})
+        sleep_score, sleep_category, deviations = compute_sleep_score(stage_percentages)
+
+        epoch_seconds = None
+        if sample_rate > 0:
+            epoch_value = DEFAULT_EPOCH_LENGTH / sample_rate
+            if epoch_value.is_integer():
+                epoch_seconds = int(epoch_value)
+
+        analysis_minutes = None
+        total_minutes = None
+        if sample_rate > 0:
+            analysis_minutes = analysis_samples / sample_rate / 60.0
+            total_minutes = total_samples / sample_rate / 60.0
+
+        report = {
+            "generated_at": generated_at,
+            "file_name": file.filename,
+            "channel": channel_label,
+            "sampling_rate": sample_rate,
+            "epoch_seconds": epoch_seconds,
+            "sleep_score": sleep_score,
+            "sleep_category": sleep_category,
+            "stage_percentages": stage_percentages,
+            "deviations": deviations,
+            "analysis_minutes": analysis_minutes,
+            "total_minutes": total_minutes,
+            "targets": {
+                "Wake": (0.0, 10.0),
+                "N1": (5.0, 10.0),
+                "N2": (45.0, 55.0),
+                "N3": (13.0, 23.0),
+                "REM": (20.0, 25.0),
+            },
+            "stage_order": ["Wake", "N1", "N2", "N3", "REM"],
+        }
+
+        try:
+            pdf_bytes = build_sleep_report_pdf(report)
+        except Exception as exc:
+            return jsonify(error=f"report rendering failed: {exc}"), 500
+
+        return send_file(
+            pdf_bytes,
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name="sleep_report.pdf",
+        )
 
     @api.post("/api/sleep/sessions")
     def create_sleep_session():

@@ -1,4 +1,156 @@
+import { useRef, useState } from "react";
+
 export default function Sleep() {
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [includeFullRecording, setIncludeFullRecording] = useState(false);
+  const [fullReport, setFullReport] = useState(false);
+  const [uploadState, setUploadState] = useState("idle");
+  const [uploadError, setUploadError] = useState("");
+  const [uploadResult, setUploadResult] = useState(null);
+  const [reportState, setReportState] = useState("idle");
+  const [reportError, setReportError] = useState("");
+  const fileInputRef = useRef(null);
+  const previewSamples = 3000;
+  const reportMinutes = 120;
+
+  const handleFileChange = (event) => {
+    const file = event.target.files && event.target.files[0];
+    setSelectedFile(file || null);
+    setUploadError("");
+    setUploadResult(null);
+    setUploadState("idle");
+    setReportError("");
+    setReportState("idle");
+  };
+
+  const handleUpload = async () => {
+    if (!selectedFile) {
+      setUploadError("Please select an EDF file first.");
+      setUploadState("error");
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", selectedFile);
+    formData.append("include_recording", includeFullRecording ? "true" : "false");
+    formData.append("preview_samples", String(previewSamples));
+
+    setUploadState("uploading");
+    setUploadError("");
+
+    try {
+      if (includeFullRecording) {
+        formData.append("download", "true");
+      }
+      const response = await fetch("/api/sleep/upload-edf", {
+        method: "POST",
+        body: formData
+      });
+      if (includeFullRecording) {
+        if (!response.ok) {
+          const responseText = await response.text();
+          throw new Error(responseText || "Upload failed.");
+        }
+        const blob = await response.blob();
+        const downloadUrl = window.URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = downloadUrl;
+        link.download = "sleep_recording.json";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.URL.revokeObjectURL(downloadUrl);
+        setUploadResult(null);
+        setUploadState("success");
+        return;
+      }
+
+      const responseText = await response.text();
+      let data = null;
+      if (responseText) {
+        try {
+          data = JSON.parse(responseText);
+        } catch (parseError) {
+          data = null;
+        }
+      }
+      if (!response.ok) {
+        const message = (data && data.error) || responseText || "Upload failed.";
+        throw new Error(message);
+      }
+      if (!data) {
+        throw new Error("Upload succeeded but no JSON was returned.");
+      }
+      setUploadResult(data);
+      setUploadState("success");
+    } catch (error) {
+      setUploadError(error.message || "Upload failed.");
+      setUploadState("error");
+    }
+  };
+
+  const handleDownloadReport = async () => {
+    if (!selectedFile) {
+      setReportError("Please select an EDF file first.");
+      setReportState("error");
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", selectedFile);
+    formData.append("report_minutes", fullReport ? "0" : String(reportMinutes));
+
+    setReportState("generating");
+    setReportError("");
+
+    try {
+      const response = await fetch("/api/sleep/report-edf", {
+        method: "POST",
+        body: formData
+      });
+
+      if (!response.ok) {
+        const responseText = await response.text();
+        let message = responseText || "Failed to generate report.";
+        try {
+          const data = JSON.parse(responseText);
+          message = data.error || message;
+        } catch (parseError) {
+          // Leave message as-is when response is not JSON.
+        }
+        throw new Error(message);
+      }
+
+      const blob = await response.blob();
+      const downloadUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = "sleep_report.pdf";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(downloadUrl);
+
+      setReportState("success");
+    } catch (error) {
+      setReportError(error.message || "Failed to generate report.");
+      setReportState("error");
+    }
+  };
+
+  const handleAnalyzeClick = () => {
+    if (!selectedFile) {
+      if (fileInputRef.current) {
+        fileInputRef.current.click();
+      } else {
+        setUploadError("Please select an EDF file first.");
+        setUploadState("error");
+      }
+      return;
+    }
+    handleUpload();
+  };
+
   return (
     <section className="dashboard-panel">
       <h2>Sleep Intelligence</h2>
@@ -14,12 +166,88 @@ export default function Sleep() {
           </p>
         </div>
         <div className="upload-actions">
-          <input id="eeg-upload" type="file" accept=".edf" />
-          <button className="primary" type="button">
+          <input
+            id="eeg-upload"
+            type="file"
+            accept=".edf,.rec"
+            onChange={handleFileChange}
+            ref={fileInputRef}
+          />
+          <label className="checkbox-row" htmlFor="include-recording">
+            <input
+              id="include-recording"
+              type="checkbox"
+              checked={includeFullRecording}
+              onChange={(event) => setIncludeFullRecording(event.target.checked)}
+            />
+            Download full recording JSON (large)
+          </label>
+          <label className="checkbox-row" htmlFor="full-report">
+            <input
+              id="full-report"
+              type="checkbox"
+              checked={fullReport}
+              onChange={(event) => setFullReport(event.target.checked)}
+            />
+            Full-night report (slower)
+          </label>
+          <button
+            className="primary"
+            type="button"
+            onClick={handleAnalyzeClick}
+            disabled={uploadState === "uploading"}
+          >
             Analyze EEG
           </button>
+          <button
+            className="ghost"
+            type="button"
+            onClick={handleDownloadReport}
+            disabled={reportState === "generating"}
+          >
+            Download PDF report
+          </button>
+        </div>
+        <div className="upload-status">
+          {selectedFile && uploadState === "idle" && (
+            <span className="muted">Selected: {selectedFile.name}</span>
+          )}
+          {uploadState === "uploading" && (
+            <span className="muted">Uploading EEG...</span>
+          )}
+          {uploadState === "success" && (
+            <span className="success-text">
+              {includeFullRecording
+                ? "Recording JSON downloaded."
+                : "JSON inputs ready."}
+            </span>
+          )}
+          {uploadState === "error" && uploadError && (
+            <span className="error-text">{uploadError}</span>
+          )}
+          {reportState === "generating" && (
+            <span className="muted">Generating PDF report...</span>
+          )}
+          {reportState === "success" && (
+            <span className="success-text">Report downloaded.</span>
+          )}
+          {reportState === "error" && reportError && (
+            <span className="error-text">{reportError}</span>
+          )}
         </div>
       </div>
+      {uploadResult && (
+        <article className="panel-card json-card">
+          <h3>EEG JSON Inputs</h3>
+          <p className="muted">
+            Metadata plus a preview of the recording. Enable full recording to
+            include all samples.
+          </p>
+          <pre className="json-output">
+            {JSON.stringify(uploadResult, null, 2)}
+          </pre>
+        </article>
+      )}
       <div className="metric-grid">
         <article className="panel-card">
           <h3>Efficiency</h3>
