@@ -20,5 +20,6 @@ pnpm-debug.log*
 # OS
 .DS_Store
 Thumbs.db
+sleep_stage_cnn_model.pth
 
 sleep-edf-database-1.0.0/
