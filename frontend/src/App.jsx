@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 
+import Circadian from "./pages/Circadian.jsx";
 import DashboardLayout from "./pages/DashboardLayout.jsx";
 import Fitness from "./pages/Fitness.jsx";
 import Landing from "./pages/Landing.jsx";
@@ -13,6 +14,7 @@ export default function App() {
       <Route path="/dashboard" element={<DashboardLayout />}>
         <Route index element={<Navigate to="sleep" replace />} />
         <Route path="sleep" element={<Sleep />} />
+        <Route path="circadian" element={<Circadian />} />
         <Route path="fitness" element={<Fitness />} />
         <Route path="mental" element={<Mental />} />
         <Route path="*" element={<Navigate to="sleep" replace />} />

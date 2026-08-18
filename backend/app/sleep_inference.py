@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
@@ -197,6 +198,48 @@ def _load_bundle(model_path_str: str) -> dict[str, Any]:
     }
 
 
+def suppress_short_false_wake_runs(sequence: Any, max_wake_run_length: int = 2) -> list[str]:
+    if sequence is None:
+        return []
+
+    labels = [str(label) for label in sequence]
+    if not labels:
+        return []
+
+    cleaned = labels[:]
+    index = 0
+    while index < len(cleaned):
+        if cleaned[index] != "Wake":
+            index += 1
+            continue
+
+        run_start = index
+        while index < len(cleaned) and cleaned[index] == "Wake":
+            index += 1
+        run_end = index
+        run_length = run_end - run_start
+
+        if run_length > max_wake_run_length:
+            continue
+
+        candidates = []
+        for neighbor_index in range(max(0, run_start - 2), min(len(cleaned), run_end + 2)):
+            if neighbor_index == run_start or neighbor_index == run_end - 1:
+                continue
+            label = cleaned[neighbor_index]
+            if label != "Wake":
+                candidates.append(label)
+
+        if not candidates:
+            continue
+
+        replacement = Counter(candidates).most_common(1)[0][0]
+        for replacement_index in range(run_start, run_end):
+            cleaned[replacement_index] = replacement
+
+    return cleaned
+
+
 def predict_sleep_sequence(sequence: Any, model_path: str | None = None) -> dict[str, Any]:
     resolved_path = str(Path(model_path).resolve()) if model_path else str(_default_model_path())
     bundle = _load_bundle(resolved_path)
@@ -218,11 +261,13 @@ def predict_sleep_sequence(sequence: Any, model_path: str | None = None) -> dict
     class_names = bundle["class_names"]
     pred_idx_list = pred_indices.cpu().numpy().astype(int).tolist()
     pred_class_list = [class_names[idx] for idx in pred_idx_list]
+    cleaned_pred_class_list = suppress_short_false_wake_runs(pred_class_list)
 
     return {
         "input_shape": list(arr.shape),
         "predicted_indices": pred_idx_list,
-        "predicted_classes": pred_class_list,
+        "predicted_classes": cleaned_pred_class_list,
+        "raw_predicted_classes": pred_class_list,
         "logits": logits.cpu().numpy().tolist(),
         "probabilities": probs.cpu().numpy().tolist(),
         "class_names": class_names,
@@ -320,10 +365,13 @@ def predict_sleep_recording(
         pred_indices.extend(preds.cpu().numpy().astype(int).tolist())
 
     class_names = bundle["class_names"]
+    raw_predicted_classes = [class_names[idx] for idx in pred_indices]
+    cleaned_predicted_classes = suppress_short_false_wake_runs(raw_predicted_classes)
     total_predicted = len(pred_indices)
     counts = {name: 0 for name in class_names}
-    for idx in pred_indices:
-        counts[class_names[idx]] += 1
+    for label in cleaned_predicted_classes:
+        if label in counts:
+            counts[label] += 1
 
     percentages = {
         name: (count / total_predicted) * 100.0 if total_predicted else 0.0
@@ -340,6 +388,8 @@ def predict_sleep_recording(
         "stage_counts": counts,
         "stage_percentages": percentages,
         "class_names": class_names,
+        "raw_predicted_classes": raw_predicted_classes,
+        "predicted_classes": cleaned_predicted_classes,
     }
 
     if sampling_frequency is not None and epoch_seconds is not None:
@@ -359,6 +409,6 @@ def predict_sleep_recording(
 
     if include_predictions:
         response["predicted_indices"] = pred_indices
-        response["predicted_classes"] = [class_names[idx] for idx in pred_indices]
+        response["predicted_classes"] = cleaned_predicted_classes
 
     return response

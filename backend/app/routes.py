@@ -22,6 +22,21 @@ from .sleep_inference import (
     predict_sleep_recording,
     predict_sleep_sequence,
 )
+from .sleep_timing import (
+    analyze_multiple_nights,
+    analyze_sleep_sequence,
+    build_interpretation,
+    circular_mean_time,
+    circular_std_minutes,
+    minutes_to_time,
+    plot_hypnogram,
+    plot_multi_night_midpoint,
+    plot_multi_night_timing,
+    plot_sleep_architecture,
+    plot_sleep_metrics_dashboard,
+    plot_sleep_stage_distribution,
+    time_to_minutes,
+)
 
 
 def register_routes(app) -> None:
@@ -95,7 +110,13 @@ def register_routes(app) -> None:
 
             channel_label = labels[channel_index]
             sample_rate = float(raw.info.get("sfreq", 0.0))
-            total_samples = int(raw.n_times)
+            target_sfreq = 100.0
+            channel_raw = raw.copy().pick([channel_index])
+            if sample_rate != 0 and sample_rate != target_sfreq:
+                channel_raw.resample(target_sfreq, verbose="error")
+            sample_rate = float(channel_raw.info.get("sfreq", sample_rate))
+            recording_start_time = raw.info.get("meas_date")
+            total_samples = int(channel_raw.n_times)
             max_samples = None
             if max_minutes and sample_rate > 0:
                 max_samples = int(sample_rate * 60 * float(max_minutes))
@@ -106,13 +127,21 @@ def register_routes(app) -> None:
             if max_samples is not None:
                 analysis_samples = min(total_samples, max_samples)
 
-            data = raw.get_data(picks=[channel_index], start=0, stop=analysis_samples)
+            data = channel_raw.get_data(picks=[0], start=0, stop=analysis_samples)
 
             recording = np.asarray(data, dtype=np.float32).reshape(-1)
             if recording.size == 0:
                 raise ValueError("selected channel contains no samples")
 
-            return recording, sample_rate, labels, channel_label, total_samples, analysis_samples
+            return (
+                recording,
+                sample_rate,
+                labels,
+                channel_label,
+                total_samples,
+                analysis_samples,
+                recording_start_time,
+            )
         finally:
             if raw is not None:
                 raw.close()
@@ -452,6 +481,146 @@ def register_routes(app) -> None:
 
         return jsonify(pattern)
 
+    @api.post("/api/sleep/analyze")
+    def analyze_sleep_sequence_route():
+        payload = request.get_json(silent=True) or {}
+        if payload.get("nights"):
+            try:
+                analysis = analyze_multiple_nights(
+                    payload.get("nights") or [],
+                    epoch_duration_seconds=int(payload.get("epoch_duration_seconds", 30)),
+                    sustained_sleep_minutes=int(payload.get("sustained_sleep_minutes", 10)),
+                    sustained_wake_minutes=int(payload.get("sustained_wake_minutes", 10)),
+                    minimum_sleep_fraction=float(payload.get("minimum_sleep_fraction", 0.8)),
+                    minimum_wake_fraction=float(payload.get("minimum_wake_fraction", 0.8)),
+                    chronotype_thresholds=payload.get("chronotype_thresholds"),
+                    population_mean_minutes=payload.get("population_mean_minutes"),
+                    population_std_minutes=payload.get("population_std_minutes"),
+                )
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+            return jsonify(analysis)
+
+        stage_sequence = payload.get("stage_sequence") or payload.get("predicted_classes") or payload.get("labels")
+        if stage_sequence is None:
+            return jsonify(error="stage_sequence is required in request body"), 400
+
+        try:
+            analysis = analyze_sleep_sequence(
+                stage_sequence,
+                epoch_duration_seconds=int(payload.get("epoch_duration_seconds", 30)),
+                sustained_sleep_minutes=int(payload.get("sustained_sleep_minutes", 10)),
+                sustained_wake_minutes=int(payload.get("sustained_wake_minutes", 10)),
+                minimum_sleep_fraction=float(payload.get("minimum_sleep_fraction", 0.8)),
+                minimum_wake_fraction=float(payload.get("minimum_wake_fraction", 0.8)),
+                recording_start_time=payload.get("recording_start_time") or payload.get("sleep_start_time"),
+                start_offset_epochs=int(payload.get("start_offset_epochs", 0)),
+                class_names=payload.get("class_names"),
+                population_mean_minutes=payload.get("population_mean_minutes"),
+                population_std_minutes=payload.get("population_std_minutes"),
+                chronotype_thresholds=payload.get("chronotype_thresholds"),
+                analysis_type=payload.get("analysis_type", "predicted"),
+            )
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+
+        return jsonify(analysis)
+
+    @api.post("/api/sleep/analyze-recording")
+    def analyze_sleep_recording():
+        files = request.files.getlist("file") or request.files.getlist("files")
+        if not files:
+            single_file = request.files.get("file") or request.files.get("files")
+            files = [single_file] if single_file is not None else []
+        if not files:
+            return jsonify(error="file is required as form-data"), 400
+
+        requested_channel = request.form.get("channel")
+        model_path = request.form.get("model_path") or app.config.get("SLEEP_MODEL_PATH") or None
+        batch_size = int(request.form.get("batch_size", 64))
+        sustained_sleep_minutes = int(request.form.get("sustained_sleep_minutes", 10))
+        sustained_wake_minutes = int(request.form.get("sustained_wake_minutes", 10))
+        minimum_sleep_fraction = float(request.form.get("minimum_sleep_fraction", 0.8))
+        minimum_wake_fraction = float(request.form.get("minimum_wake_fraction", 0.8))
+
+        analyses = []
+        for index, file in enumerate(files):
+            if file is None or not file.filename:
+                continue
+            try:
+                (
+                    recording,
+                    sample_rate,
+                    labels,
+                    channel_label,
+                    total_samples,
+                    analysis_samples,
+                    recording_start_time,
+                ) = read_edf_signal(file, requested_channel)
+                pattern = predict_sleep_recording(
+                    recording,
+                    model_path=model_path,
+                    sampling_frequency=100,
+                    epoch_seconds=30,
+                    include_predictions=True,
+                    batch_size=batch_size,
+                )
+                analysis = analyze_sleep_sequence(
+                    pattern.get("predicted_classes") or [],
+                    epoch_duration_seconds=int(round(DEFAULT_EPOCH_LENGTH / sample_rate)) if sample_rate > 0 else 30,
+                    sustained_sleep_minutes=sustained_sleep_minutes,
+                    sustained_wake_minutes=sustained_wake_minutes,
+                    minimum_sleep_fraction=minimum_sleep_fraction,
+                    minimum_wake_fraction=minimum_wake_fraction,
+                    recording_start_time=recording_start_time,
+                    start_offset_epochs=int(pattern.get("skipped_initial_epochs", 0)),
+                    class_names=pattern.get("class_names"),
+                    analysis_type="predicted",
+                )
+                analysis.update(
+                    {
+                        "file_name": file.filename,
+                        "channel": channel_label,
+                        "sampling_rate": sample_rate,
+                        "recording_total_samples": total_samples,
+                        "analysis_samples": analysis_samples,
+                        "recording_preview": recording[: min(3000, int(recording.size))].tolist(),
+                        "predictions": pattern,
+                    }
+                )
+                if index == 0:
+                    analysis["analysis_role"] = "primary"
+                analyses.append(analysis)
+            except FileNotFoundError as exc:
+                return jsonify(error=str(exc)), 503
+            except ValueError as exc:
+                return jsonify(error=str(exc)), 400
+            except Exception as exc:
+                return jsonify(error=f"analysis failed: {exc}"), 500
+
+        if not analyses:
+            return jsonify(error="no valid files were provided"), 400
+
+        if len(analyses) == 1:
+            return jsonify(analyses[0])
+
+        batch = analyze_multiple_nights(
+            [
+                {
+                    "stage_sequence": item.get("predictions", {}).get("predicted_classes", []),
+                    "recording_start_time": item.get("recording_start_time"),
+                    "start_offset_epochs": item.get("skipped_initial_epochs", 0),
+                    "class_names": item.get("predictions", {}).get("class_names"),
+                    "sleep_date": item.get("sleep_date"),
+                    "night_id": item.get("file_name"),
+                    "analysis_type": "predicted",
+                }
+                for item in analyses
+            ]
+        )
+        batch["nights"] = analyses
+        return jsonify(batch)
+
     @api.post("/api/sleep/upload-edf")
     def upload_edf_recording():
         file = request.files.get("file")
@@ -478,6 +647,7 @@ def register_routes(app) -> None:
                 channel_label,
                 total_samples,
                 analysis_samples,
+                recording_start_time,
             ) = read_edf_signal(file, requested_channel)
 
             preview_samples = max(0, min(preview_samples, int(recording.size)))
@@ -512,6 +682,7 @@ def register_routes(app) -> None:
                 "samples": int(analysis_samples),
                 "duration_seconds": duration_seconds,
                 "stats": stats,
+                "recording_start_time": recording_start_time.isoformat() if hasattr(recording_start_time, "isoformat") else (str(recording_start_time) if recording_start_time else None),
             }
 
             if include_recording and download_full:
@@ -556,6 +727,7 @@ def register_routes(app) -> None:
                 channel_label,
                 total_samples,
                 analysis_samples,
+                recording_start_time,
             ) = read_edf_signal(file, requested_channel, max_minutes=report_minutes)
             pattern = predict_sleep_recording(
                 recording,

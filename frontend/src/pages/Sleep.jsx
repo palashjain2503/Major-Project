@@ -23,6 +23,13 @@ export default function Sleep() {
     setReportState("idle");
   };
 
+  const persistCircadianSequence = (sequence) => {
+    if (!Array.isArray(sequence) || sequence.length === 0) return;
+    const normalized = sequence.map((value) => String(value));
+    localStorage.setItem("circadian-stage-sequence", JSON.stringify(normalized));
+    window.dispatchEvent(new CustomEvent("circadian-stage-updated"));
+  };
+
   const handleUpload = async () => {
     if (!selectedFile) {
       setUploadError("Please select an EDF file first.");
@@ -81,6 +88,35 @@ export default function Sleep() {
       if (!data) {
         throw new Error("Upload succeeded but no JSON was returned.");
       }
+
+      const predictionForm = new FormData();
+      predictionForm.append("file", selectedFile);
+      const predictionResponse = await fetch("/api/sleep/analyze-recording", {
+        method: "POST",
+        body: predictionForm
+      });
+
+      const predictionText = await predictionResponse.text();
+      let predictionData = null;
+      if (predictionText) {
+        try {
+          predictionData = JSON.parse(predictionText);
+        } catch (parseError) {
+          predictionData = null;
+        }
+      }
+
+      const predictedClasses =
+        predictionData?.predicted_classes ||
+        predictionData?.stage_sequence ||
+        predictionData?.labels ||
+        predictionData?.predictions?.predicted_classes ||
+        [];
+
+      if (Array.isArray(predictedClasses) && predictedClasses.length > 0) {
+        persistCircadianSequence(predictedClasses);
+      }
+
       setUploadResult(data);
       setUploadState("success");
     } catch (error) {

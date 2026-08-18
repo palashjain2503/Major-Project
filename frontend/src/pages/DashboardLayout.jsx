@@ -3,6 +3,7 @@ import { NavLink, Outlet } from "react-router-dom";
 
 const navItems = [
   { to: "/dashboard/sleep", label: "Sleep" },
+  { to: "/dashboard/circadian", label: "Circadian" },
   { to: "/dashboard/fitness", label: "Fitness" },
   { to: "/dashboard/mental", label: "Mental Wellness" }
 ];
