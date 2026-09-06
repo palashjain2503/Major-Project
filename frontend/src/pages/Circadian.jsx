@@ -120,10 +120,13 @@ export default function Circadian() {
         { label: "Final awakening", value: activeAnalysis.final_awakening || "--" },
         { label: "Sleep midpoint", value: activeAnalysis.sleep_midpoint || "--" },
         { label: "Chronotype", value: activeAnalysis.chronotype || "--" },
-        {
-          label: "Sleep efficiency",
-          value: activeAnalysis.sleep_efficiency_percent == null ? "--%" : `${activeAnalysis.sleep_efficiency_percent}%`
-        },
+          {
+            label: "Sleep efficiency",
+            value:
+              activeAnalysis.sleep_efficiency_percent == null
+                ? "--%"
+                : `${Number(activeAnalysis.sleep_efficiency_percent).toFixed(3)}%`,
+          },
         {
           label: "TST",
           value: activeAnalysis.total_sleep_time_minutes == null ? "-- min" : `${activeAnalysis.total_sleep_time_minutes} min`
@@ -161,7 +164,11 @@ export default function Circadian() {
       items.push(`Sleep midpoint falls around ${analysis.sleep_midpoint}.`);
     }
     if (analysis?.sleep_efficiency_percent != null) {
-      items.push(`Sleep efficiency is ${analysis.sleep_efficiency_percent.toFixed(1)}%.`);
+      try {
+        items.push(`Sleep efficiency is ${Number(analysis.sleep_efficiency_percent).toFixed(3)}%.`);
+      } catch {
+        items.push(`Sleep efficiency is ${analysis.sleep_efficiency_percent}%.`);
+      }
     }
     if (analysis?.time_in_bed_minutes != null && analysis?.total_sleep_time_minutes != null) {
       items.push(`Total sleep time is ${analysis.total_sleep_time_minutes} min in ${analysis.time_in_bed_minutes} min in bed.`);
@@ -176,7 +183,6 @@ export default function Circadian() {
   const handleAnalyze = async (inputOverride = stageInput) => {
     setIsLoading(true);
     setError("");
-
     try {
       const stages = parseStageSequence(inputOverride);
       if (!stages.length) {
@@ -215,7 +221,6 @@ export default function Circadian() {
         ? "Backend API is not responding. Start the Flask server on localhost:5000 and refresh the page."
         : message;
       setError(friendlyMessage);
-      setAnalysis(emptyAnalysis);
     } finally {
       setIsLoading(false);
     }

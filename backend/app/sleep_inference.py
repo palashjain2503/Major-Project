@@ -240,7 +240,11 @@ def suppress_short_false_wake_runs(sequence: Any, max_wake_run_length: int = 2) 
     return cleaned
 
 
-def predict_sleep_sequence(sequence: Any, model_path: str | None = None) -> dict[str, Any]:
+def predict_sleep_sequence(
+    sequence: Any,
+    model_path: str | None = None,
+    min_confidence: float = 0.5,
+) -> dict[str, Any]:
     resolved_path = str(Path(model_path).resolve()) if model_path else str(_default_model_path())
     bundle = _load_bundle(resolved_path)
 
@@ -257,11 +261,16 @@ def predict_sleep_sequence(sequence: Any, model_path: str | None = None) -> dict
         logits = model(x)
         probs = torch.softmax(logits, dim=1)
         pred_indices = torch.argmax(probs, dim=1)
+        confidences = torch.max(probs, dim=1).values
 
     class_names = bundle["class_names"]
     pred_idx_list = pred_indices.cpu().numpy().astype(int).tolist()
     pred_class_list = [class_names[idx] for idx in pred_idx_list]
     cleaned_pred_class_list = suppress_short_false_wake_runs(pred_class_list)
+    confidence_list = confidences.cpu().numpy().astype(float).tolist()
+    low_confidence_indices = [
+        idx for idx, conf in enumerate(confidence_list) if conf < min_confidence
+    ]
 
     return {
         "input_shape": list(arr.shape),
@@ -270,6 +279,9 @@ def predict_sleep_sequence(sequence: Any, model_path: str | None = None) -> dict
         "raw_predicted_classes": pred_class_list,
         "logits": logits.cpu().numpy().tolist(),
         "probabilities": probs.cpu().numpy().tolist(),
+        "confidence": confidence_list,
+        "min_confidence_threshold": min_confidence,
+        "low_confidence_indices": low_confidence_indices,
         "class_names": class_names,
         "model_path": resolved_path,
     }
@@ -297,6 +309,7 @@ def predict_sleep_recording(
     epoch_seconds: int | None = None,
     include_predictions: bool = False,
     batch_size: int = 64,
+    min_confidence: float = 0.5,
 ) -> dict[str, Any]:
     resolved_path = str(Path(model_path).resolve()) if model_path else str(_default_model_path())
     bundle = _load_bundle(resolved_path)
@@ -355,6 +368,7 @@ def predict_sleep_recording(
 
     model = bundle["model"]
     pred_indices: list[int] = []
+    confidences: list[float] = []
 
     for batch in _iter_sequence_batches(epochs, sequence_length, batch_size):
         x = torch.tensor(batch, dtype=torch.float32)
@@ -362,12 +376,19 @@ def predict_sleep_recording(
             logits = model(x)
             probs = torch.softmax(logits, dim=1)
             preds = torch.argmax(probs, dim=1)
+            batch_confidence = torch.max(probs, dim=1).values
         pred_indices.extend(preds.cpu().numpy().astype(int).tolist())
+        confidences.extend(batch_confidence.cpu().numpy().astype(float).tolist())
 
     class_names = bundle["class_names"]
     raw_predicted_classes = [class_names[idx] for idx in pred_indices]
     cleaned_predicted_classes = suppress_short_false_wake_runs(raw_predicted_classes)
     total_predicted = len(pred_indices)
+    low_confidence_indices = [
+        idx for idx, conf in enumerate(confidences) if conf < min_confidence
+    ]
+    low_confidence_epoch_count = len(low_confidence_indices)
+    mean_confidence = float(np.mean(confidences)) if confidences else None
     counts = {name: 0 for name in class_names}
     for label in cleaned_predicted_classes:
         if label in counts:
@@ -390,6 +411,9 @@ def predict_sleep_recording(
         "class_names": class_names,
         "raw_predicted_classes": raw_predicted_classes,
         "predicted_classes": cleaned_predicted_classes,
+        "mean_confidence": mean_confidence,
+        "min_confidence_threshold": min_confidence,
+        "low_confidence_epoch_count": low_confidence_epoch_count,
     }
 
     if sampling_frequency is not None and epoch_seconds is not None:
@@ -410,5 +434,7 @@ def predict_sleep_recording(
     if include_predictions:
         response["predicted_indices"] = pred_indices
         response["predicted_classes"] = cleaned_predicted_classes
+        response["confidence"] = confidences
+        response["low_confidence_indices"] = low_confidence_indices
 
     return response

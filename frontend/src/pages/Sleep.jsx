@@ -1,4 +1,40 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import Hypnogram from "../components/Hypnogram.jsx";
+import WaveformChart from "../components/WaveformChart.jsx";
+import { getUserId } from "../lib/userId.js";
+
+function countSleepCycles(stages) {
+  if (!Array.isArray(stages)) return null;
+  let cycles = 0;
+  let previous = null;
+  for (const stage of stages) {
+    if (stage === "REM" && previous !== "REM") cycles += 1;
+    previous = stage;
+  }
+  return cycles;
+}
+
+function segmentsFromStages(stages, epochSeconds) {
+  if (!Array.isArray(stages) || stages.length === 0) return [];
+  const segments = [];
+  let startEpoch = 0;
+  let current = stages[0];
+  for (let index = 1; index <= stages.length; index += 1) {
+    if (index === stages.length || stages[index] !== current) {
+      segments.push({
+        start_sec: startEpoch * epochSeconds,
+        end_sec: index * epochSeconds,
+        stage: String(current)
+      });
+      if (index < stages.length) {
+        current = stages[index];
+        startEpoch = index;
+      }
+    }
+  }
+  return segments;
+}
 
 export default function Sleep() {
   const [selectedFile, setSelectedFile] = useState(null);
@@ -7,20 +43,59 @@ export default function Sleep() {
   const [uploadState, setUploadState] = useState("idle");
   const [uploadError, setUploadError] = useState("");
   const [uploadResult, setUploadResult] = useState(null);
+  const [analysisResult, setAnalysisResult] = useState(null);
   const [reportState, setReportState] = useState("idle");
   const [reportError, setReportError] = useState("");
+  const [sessions, setSessions] = useState([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState("");
+  const [selectedSessionId, setSelectedSessionId] = useState(null);
   const fileInputRef = useRef(null);
   const previewSamples = 3000;
   const reportMinutes = 120;
+
+  const userId = getUserId();
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    setSessionsError("");
+    try {
+      const response = await fetch(`/api/sleep/sessions?user_id=${userId}&limit=30`);
+      if (!response.ok) throw new Error("Could not load sleep sessions");
+      const data = await response.json();
+      // If the user has no personal sessions, fall back to any recent session
+      if ((!data || data.length === 0)) {
+        try {
+          const fallbackRes = await fetch(`/api/sleep/sessions?limit=30`);
+          const fallbackData = fallbackRes.ok ? await fallbackRes.json() : [];
+          setSessions(fallbackData);
+        } catch {
+          setSessions([]);
+        }
+      } else {
+        setSessions(data);
+      }
+    } catch (err) {
+      setSessionsError(err.message || "Could not load sleep sessions");
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    loadSessions();
+  }, [loadSessions]);
 
   const handleFileChange = (event) => {
     const file = event.target.files && event.target.files[0];
     setSelectedFile(file || null);
     setUploadError("");
     setUploadResult(null);
+    setAnalysisResult(null);
     setUploadState("idle");
     setReportError("");
     setReportState("idle");
+    setSelectedSessionId(null);
   };
 
   const persistCircadianSequence = (sequence) => {
@@ -28,6 +103,51 @@ export default function Sleep() {
     const normalized = sequence.map((value) => String(value));
     localStorage.setItem("circadian-stage-sequence", JSON.stringify(normalized));
     window.dispatchEvent(new CustomEvent("circadian-stage-updated"));
+  };
+
+  const persistSession = async (analysis, fileName) => {
+    const stages = analysis?.predictions?.predicted_classes;
+    const efficiency = analysis?.sleep_efficiency_percent;
+    const latencyMinutes = analysis?.sleep_onset_minutes_from_recording_start;
+    if (efficiency == null || latencyMinutes == null) return;
+
+    const epochSeconds = analysis?.epoch_duration_seconds || 30;
+    const stagePercentages = analysis?.stage_percentages || {};
+    const sleepDate = analysis?.recording_start_time
+      ? String(analysis.recording_start_time).slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+
+    const payload = {
+      user_id: userId,
+      sleep_date: sleepDate,
+      source: "upload",
+      edf_filename: fileName || undefined,
+      metrics: {
+        efficiency,
+        latency_minutes: latencyMinutes,
+        deep_sleep_pct: stagePercentages.N3,
+        rem_sleep_pct: stagePercentages.REM,
+        cycles: countSleepCycles(stages)
+      },
+      stage_percentages: stagePercentages,
+      stage_segments: segmentsFromStages(stages, epochSeconds),
+      predicted_classes: stages,
+      epoch_seconds: epochSeconds,
+      waso_minutes: analysis?.waso_minutes
+    };
+
+    try {
+      await fetch("/api/sleep/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      await loadSessions();
+      // Notify dashboard to refresh summary when a new session is persisted.
+      window.dispatchEvent(new CustomEvent("dashboard-data-updated"));
+    } catch {
+      // Non-fatal: the analysis is still shown above even if saving history fails.
+    }
   };
 
   const handleUpload = async () => {
@@ -44,6 +164,7 @@ export default function Sleep() {
 
     setUploadState("uploading");
     setUploadError("");
+    setAnalysisResult(null);
 
     try {
       if (includeFullRecording) {
@@ -107,14 +228,20 @@ export default function Sleep() {
       }
 
       const predictedClasses =
+        predictionData?.predictions?.predicted_classes ||
         predictionData?.predicted_classes ||
         predictionData?.stage_sequence ||
         predictionData?.labels ||
-        predictionData?.predictions?.predicted_classes ||
         [];
 
       if (Array.isArray(predictedClasses) && predictedClasses.length > 0) {
         persistCircadianSequence(predictedClasses);
+      }
+
+      if (predictionData && predictionResponse.ok) {
+        setAnalysisResult(predictionData);
+        setSelectedSessionId(null);
+        await persistSession(predictionData, selectedFile.name);
       }
 
       setUploadResult(data);
@@ -187,6 +314,34 @@ export default function Sleep() {
     handleUpload();
   };
 
+  const selectedSession = selectedSessionId
+    ? sessions.find((session) => session.id === selectedSessionId)
+    : null;
+  const latestSession = sessions[0];
+  const displaySession = selectedSession || latestSession;
+
+  const hypnogramSegments = displaySession?.stage_segments;
+  const hypnogramStages = analysisResult
+    ? analysisResult?.predictions?.predicted_classes
+    : displaySession?.predicted_classes;
+  const hypnogramEpochSeconds = analysisResult
+    ? analysisResult?.epoch_duration_seconds || 30
+    : displaySession?.epoch_seconds || 30;
+
+  // If the stored session lacks explicit `stage_segments` but has a
+  // `predicted_classes` array, compute segments client-side so the
+  // hypnogram can render reliably.
+  const computedSessionSegments =
+    !hypnogramSegments && displaySession?.predicted_classes
+      ? segmentsFromStages(displaySession.predicted_classes, hypnogramEpochSeconds)
+      : hypnogramSegments;
+
+  const metrics = displaySession?.metrics;
+  const summaryText =
+    metrics && metrics.efficiency != null
+      ? `Efficiency ${metrics.efficiency}%, Deep sleep ${metrics.deep_sleep_pct ?? "-"}%, REM ${metrics.rem_sleep_pct ?? "-"}%.`
+      : "No sessions logged yet - upload an EDF file to get your first hypnogram and metrics.";
+
   return (
     <section className="dashboard-panel">
       <h2>Sleep Intelligence</h2>
@@ -233,7 +388,7 @@ export default function Sleep() {
             onClick={handleAnalyzeClick}
             disabled={uploadState === "uploading"}
           >
-            Analyze EEG
+            {uploadState === "uploading" ? "Analyzing..." : "Analyze EEG"}
           </button>
           <button
             className="ghost"
@@ -255,7 +410,7 @@ export default function Sleep() {
             <span className="success-text">
               {includeFullRecording
                 ? "Recording JSON downloaded."
-                : "JSON inputs ready."}
+                : "Analysis complete - hypnogram and metrics updated below."}
             </span>
           )}
           {uploadState === "error" && uploadError && (
@@ -288,23 +443,45 @@ export default function Sleep() {
         <article className="panel-card">
           <h3>Efficiency</h3>
           <ul>
-            <li>Sleep efficiency (TST / TIB)</li>
-            <li>Sleep onset latency</li>
+            <li>
+              Sleep efficiency (TST / TIB)
+              {metrics?.efficiency != null ? ` - ${metrics.efficiency}%` : ""}
+            </li>
+            <li>
+              Sleep onset latency
+              {metrics?.latency_minutes != null ? ` - ${metrics.latency_minutes} min` : ""}
+            </li>
             <li>REM onset latency</li>
           </ul>
         </article>
         <article className="panel-card">
           <h3>Architecture</h3>
           <ul>
-            <li>NREM→REM cycle count</li>
-            <li>% of TST in each stage</li>
-            <li>SWS / REM balance</li>
+            <li>
+              NREM&rarr;REM cycle count{metrics?.cycles != null ? ` - ${metrics.cycles}` : ""}
+            </li>
+            <li>
+              % of TIB in each stage
+              {displaySession?.stage_percentages
+                ? ` - ${Object.entries(displaySession.stage_percentages)
+                    .map(([stage, pct]) => `${stage} ${pct}%`)
+                    .join(", ")}`
+                : ""}
+            </li>
+            <li>
+              SWS / REM balance
+              {metrics?.deep_sleep_pct != null && metrics?.rem_sleep_pct != null
+                ? ` - ${metrics.deep_sleep_pct}% / ${metrics.rem_sleep_pct}%`
+                : ""}
+            </li>
           </ul>
         </article>
         <article className="panel-card">
           <h3>Continuity</h3>
           <ul>
-            <li>WASO (minutes)</li>
+            <li>
+              WASO (minutes){displaySession?.waso_minutes != null ? ` - ${displaySession.waso_minutes}` : ""}
+            </li>
             <li>Distinct awakenings</li>
             <li>Fragmentation index</li>
           </ul>
@@ -313,33 +490,74 @@ export default function Sleep() {
       <div className="panel-grid">
         <article className="panel-card">
           <h3>Hypnogram</h3>
-          <div className="chart-placeholder"></div>
+          <Hypnogram
+            // Render hypnogram only when there is an analysis result or when
+            // there is a display session (latest or selected) that contains
+            // stage segments/classes. This avoids showing the empty chart on
+            // initial load while still showing valid sessions.
+            segments={analysisResult ? hypnogramSegments : computedSessionSegments ?? null}
+            stages={analysisResult ? analysisResult?.predictions?.predicted_classes : displaySession?.predicted_classes ?? null}
+            epochSeconds={hypnogramEpochSeconds}
+          />
         </article>
         <article className="panel-card">
           <h3>Raw EEG + Stage Labels</h3>
-          <div className="chart-placeholder"></div>
+          <WaveformChart values={uploadResult?.recording_preview || analysisResult?.recording_preview} />
         </article>
       </div>
       <div className="panel-grid">
         <article className="panel-card">
-          <h3>Last Night</h3>
-          <p>Efficiency 86%, Deep sleep 21%, REM 18%.</p>
-          <div className="chip-row">
-            <span>Latency 18m</span>
-            <span>Cycles 4</span>
-            <span>Wake 6%</span>
-          </div>
+          <h3>{selectedSession ? "Selected session" : "Last night"}</h3>
+          <p>{summaryText}</p>
+          {metrics && (
+            <div className="chip-row">
+              <span>Latency {metrics.latency_minutes ?? "-"}m</span>
+              <span>Cycles {metrics.cycles ?? "-"}</span>
+              <span>
+                Wake{" "}
+                {displaySession?.stage_percentages?.Wake != null
+                  ? `${displaySession.stage_percentages.Wake}%`
+                  : "-"}
+              </span>
+            </div>
+          )}
         </article>
         <article className="panel-card">
-          <h3>EEG Review</h3>
-          <p>Stage overlay ready for waveform inspection.</p>
-          <div className="mini-timeline">
-            <span></span>
-            <span className="active"></span>
-            <span></span>
-            <span></span>
-            <span></span>
-          </div>
+          <h3>Sleep history</h3>
+          {sessionsLoading && <p className="muted">Loading sessions...</p>}
+          {sessionsError && <p className="error-text">{sessionsError}</p>}
+          {!sessionsLoading && sessions.length === 0 && (
+            <p className="muted">No sessions yet - analyze an EDF file to log your first one.</p>
+          )}
+          <ul className="entry-list session-list">
+            {sessions.map((session) => (
+              <li
+                key={session.id}
+                className={session.id === selectedSessionId ? "session-item-active" : ""}
+                onClick={() => {
+                      setSelectedSessionId(session.id);
+                      setAnalysisResult(null);
+                      // Persist the selected session's stage sequence so the
+                      // Circadian page and other consumers update automatically.
+                      if (session && Array.isArray(session.predicted_classes) && session.predicted_classes.length) {
+                        persistCircadianSequence(session.predicted_classes);
+                      }
+                }}
+                role="button"
+                tabIndex={0}
+              >
+                <div>
+                  <strong>{session.sleep_date}</strong>
+                  <span className="muted"> - {session.source || "session"}</span>
+                </div>
+                <div className="entry-meta">
+                  <span>Efficiency {session.metrics?.efficiency ?? "-"}%</span>
+                  <span>Deep {session.metrics?.deep_sleep_pct ?? "-"}%</span>
+                  <span>REM {session.metrics?.rem_sleep_pct ?? "-"}%</span>
+                </div>
+              </li>
+            ))}
+          </ul>
         </article>
       </div>
     </section>
