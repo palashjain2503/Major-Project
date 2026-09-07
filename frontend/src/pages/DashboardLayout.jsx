@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 
+<<<<<<< Updated upstream
 import { getUserId } from "../lib/userId.js";
+=======
+import { getUserId, DEMO_USER_ID } from "../lib/userId.js";
+>>>>>>> Stashed changes
 
 const navItems = [
   { to: "/dashboard/sleep", label: "Sleep" },
@@ -42,21 +46,33 @@ export default function DashboardLayout() {
       // Fallback: if the user has no personal logs, try to show a recent demo
       if (!sleep) {
         try {
+<<<<<<< Updated upstream
           const fallback = await fetch(`/api/sleep/sessions?limit=1`);
+=======
+          const fallback = await fetch(`/api/sleep/sessions?user_id=${DEMO_USER_ID}&limit=1`);
+>>>>>>> Stashed changes
           const fallbackData = fallback.ok ? await fallback.json() : [];
           sleep = fallbackData[0];
         } catch {}
       }
       if (!fitness) {
         try {
+<<<<<<< Updated upstream
           const fallback = await fetch(`/api/fitness/workouts?limit=1`);
+=======
+          const fallback = await fetch(`/api/fitness/workouts?user_id=${DEMO_USER_ID}&limit=1`);
+>>>>>>> Stashed changes
           const fallbackData = fallback.ok ? await fallback.json() : [];
           fitness = fallbackData[0];
         } catch {}
       }
       if (!mood) {
         try {
+<<<<<<< Updated upstream
           const fallback = await fetch(`/api/mental/moods?limit=1`);
+=======
+          const fallback = await fetch(`/api/mental/moods?user_id=${DEMO_USER_ID}&limit=1`);
+>>>>>>> Stashed changes
           const fallbackData = fallback.ok ? await fallback.json() : [];
           mood = fallbackData[0];
         } catch {}
@@ -139,7 +155,13 @@ export default function DashboardLayout() {
             <h1>Today at a glance</h1>
           </div>
           <div className="dashboard-actions">
+<<<<<<< Updated upstream
             <button className="primary">Generate weekly report</button>
+=======
+            <button className="primary" type="button" disabled title="Coming soon">
+              Generate weekly report
+            </button>
+>>>>>>> Stashed changes
             {import.meta.env && import.meta.env.DEV && (
               <button
                 className="ghost"

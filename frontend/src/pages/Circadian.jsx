@@ -233,7 +233,7 @@ export default function Circadian() {
           <p className="eyebrow">Circadian timing</p>
           <h2>Preliminary chronotype & sleep midpoint</h2>
         </div>
-        <button type="button" className="primary" onClick={handleAnalyze} disabled={isLoading}>
+        <button type="button" className="primary" onClick={() => handleAnalyze()} disabled={isLoading}>
           {isLoading ? "Analyzing..." : "Analyze timing"}
         </button>
       </div>

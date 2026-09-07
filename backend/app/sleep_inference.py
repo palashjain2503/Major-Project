@@ -6,9 +6,17 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
-import numpy as np
-import torch
-import torch.nn as nn
+try:
+    import numpy as np
+except Exception:  # pragma: no cover - handled when the model path is used
+    np = None
+
+try:
+    import torch
+    import torch.nn as nn
+except Exception:  # pragma: no cover - optional for apps that don't use sleep inference
+    torch = None
+    nn = None
 
 
 DEFAULT_CLASS_NAMES = ["Wake", "N1", "N2", "N3", "REM"]
@@ -160,7 +168,31 @@ def _load_bundle(model_path_str: str) -> dict[str, Any]:
             "Train and export the notebook checkpoint first."
         )
 
-    checkpoint = torch.load(model_path, map_location="cpu")
+    if model_path.stat().st_size < 10_000:
+        try:
+            head = model_path.read_bytes()[:200]
+            if head.startswith(b"version https://git-lfs.github.com/spec"):
+                raise ValueError(
+                    f"Model checkpoint at {model_path} is a Git LFS pointer file "
+                    f"({model_path.stat().st_size} bytes), not the actual weights. "
+                    "Run 'git lfs install && git lfs pull' in the repo to download "
+                    "the real checkpoint, then restart the server."
+                )
+        except ValueError:
+            raise
+        except OSError:
+            pass
+
+    try:
+        checkpoint = torch.load(model_path, map_location="cpu")
+    except Exception as exc:
+        raise ValueError(
+            f"Failed to load model checkpoint at {model_path}: {exc}. "
+            "If this is a 'invalid load key' or similar unpickling error, the "
+            "file is likely corrupted or truncated (a common cause: it's a Git "
+            "LFS pointer file rather than the real weights - run "
+            "'git lfs install && git lfs pull' and retry)."
+        ) from exc
 
     config = checkpoint.get("config", {}) if isinstance(checkpoint, dict) else {}
     num_classes = int(config.get("num_classes", 5))

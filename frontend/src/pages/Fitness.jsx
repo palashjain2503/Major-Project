@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 
+<<<<<<< Updated upstream
 import { getUserId } from "../lib/userId.js";
+=======
+import { getUserId, DEMO_USER_ID } from "../lib/userId.js";
+>>>>>>> Stashed changes
 
 const emptyForm = {
   activity_type: "Run",
@@ -38,7 +42,11 @@ export default function Fitness() {
       const data = await response.json();
       if (!data || data.length === 0) {
         try {
+<<<<<<< Updated upstream
           const fallback = await fetch(`/api/fitness/workouts?limit=20`);
+=======
+          const fallback = await fetch(`/api/fitness/workouts?user_id=${DEMO_USER_ID}&limit=20`);
+>>>>>>> Stashed changes
           const fallbackData = fallback.ok ? await fallback.json() : [];
           setWorkouts(fallbackData);
         } catch {
@@ -139,7 +147,11 @@ export default function Fitness() {
           duration and calories alone.
         </p>
         <p className="muted">
+<<<<<<< Updated upstream
           How HRV recovery works: paste a short series (>= 30) of inter-beat
+=======
+          How HRV recovery works: paste a short series ({"\u2265"} 30) of inter-beat
+>>>>>>> Stashed changes
           intervals in milliseconds (e.g. "800, 810, 790, ..."). The app computes
           RMSSD and SDNN from those IBIs and derives a recovery score (0-100)
           and an intensity label. Use chest-strap or validated sensor exports

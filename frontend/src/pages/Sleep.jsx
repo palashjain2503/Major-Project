@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import Hypnogram from "../components/Hypnogram.jsx";
 import WaveformChart from "../components/WaveformChart.jsx";
+<<<<<<< Updated upstream
 import { getUserId } from "../lib/userId.js";
+=======
+import { getUserId, DEMO_USER_ID } from "../lib/userId.js";
+>>>>>>> Stashed changes
 
 function countSleepCycles(stages) {
   if (!Array.isArray(stages)) return null;
@@ -66,7 +70,11 @@ export default function Sleep() {
       // If the user has no personal sessions, fall back to any recent session
       if ((!data || data.length === 0)) {
         try {
+<<<<<<< Updated upstream
           const fallbackRes = await fetch(`/api/sleep/sessions?limit=30`);
+=======
+          const fallbackRes = await fetch(`/api/sleep/sessions?user_id=${DEMO_USER_ID}&limit=30`);
+>>>>>>> Stashed changes
           const fallbackData = fallbackRes.ok ? await fallbackRes.json() : [];
           setSessions(fallbackData);
         } catch {
@@ -320,13 +328,21 @@ export default function Sleep() {
   const latestSession = sessions[0];
   const displaySession = selectedSession || latestSession;
 
+<<<<<<< Updated upstream
   const hypnogramSegments = displaySession?.stage_segments;
+=======
+  // Same pattern as the raw EEG chart below: when a fresh analysis just
+  // ran, pull straight from analysisResult; only fall back to a saved
+  // session (segments preferred, else computed from its stages) when
+  // there's no fresh analysis to show (e.g. browsing session history).
+>>>>>>> Stashed changes
   const hypnogramStages = analysisResult
     ? analysisResult?.predictions?.predicted_classes
     : displaySession?.predicted_classes;
   const hypnogramEpochSeconds = analysisResult
     ? analysisResult?.epoch_duration_seconds || 30
     : displaySession?.epoch_seconds || 30;
+<<<<<<< Updated upstream
 
   // If the stored session lacks explicit `stage_segments` but has a
   // `predicted_classes` array, compute segments client-side so the
@@ -335,6 +351,14 @@ export default function Sleep() {
     !hypnogramSegments && displaySession?.predicted_classes
       ? segmentsFromStages(displaySession.predicted_classes, hypnogramEpochSeconds)
       : hypnogramSegments;
+=======
+  const hypnogramSegments = analysisResult
+    ? null
+    : displaySession?.stage_segments ||
+      (displaySession?.predicted_classes
+        ? segmentsFromStages(displaySession.predicted_classes, hypnogramEpochSeconds)
+        : null);
+>>>>>>> Stashed changes
 
   const metrics = displaySession?.metrics;
   const summaryText =
@@ -491,12 +515,17 @@ export default function Sleep() {
         <article className="panel-card">
           <h3>Hypnogram</h3>
           <Hypnogram
+<<<<<<< Updated upstream
             // Render hypnogram only when there is an analysis result or when
             // there is a display session (latest or selected) that contains
             // stage segments/classes. This avoids showing the empty chart on
             // initial load while still showing valid sessions.
             segments={analysisResult ? hypnogramSegments : computedSessionSegments ?? null}
             stages={analysisResult ? analysisResult?.predictions?.predicted_classes : displaySession?.predicted_classes ?? null}
+=======
+            segments={hypnogramSegments}
+            stages={hypnogramStages}
+>>>>>>> Stashed changes
             epochSeconds={hypnogramEpochSeconds}
           />
         </article>

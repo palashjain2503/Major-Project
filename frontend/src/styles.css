@@ -199,6 +199,22 @@ button:hover {
   color: var(--accent-dark);
 }
 
+button:disabled,
+.primary:disabled,
+.ghost:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+button:disabled:hover,
+.primary:disabled:hover,
+.ghost:disabled:hover {
+  transform: none;
+  box-shadow: none;
+}
+
 .hero-panel {
   display: grid;
   gap: 16px;
